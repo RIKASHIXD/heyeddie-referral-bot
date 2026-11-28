@@ -171,13 +171,7 @@ async def run_batch(app: App, chat_id: int, count: int) -> None:
             if app.cancel.is_set():
                 raise StoppedError("stopped before start")
 
-            mail, mail_http = app.pool.take()
-            eddie_http = httpx.AsyncClient(
-                timeout=30,
-                headers={"User-Agent": config.user_agent},
-                follow_redirects=False,
-            )
-            email = mail.address
+            email = ""
             stage = 0
             detail = "preparing"
 
@@ -194,81 +188,112 @@ async def run_batch(app: App, chat_id: int, count: int) -> None:
                     stop_keyboard(),
                 )
 
-            try:
-                await progress("inbox created")
-
-                session = await EddieSession.signup(
-                    eddie_http,
-                    email,
-                    app.link,
-                    partial(mail.wait_for_code, cancel=app.cancel),
-                    config,
-                    progress,
-                    app.cancel,
+            for attempt in range(config.domain_retries):
+                mail, mail_http, provider_name = await app.pool.take()
+                eddie_http = httpx.AsyncClient(
+                    timeout=30,
+                    headers={"User-Agent": config.user_agent},
+                    follow_redirects=False,
                 )
-                await progress("signed in")
+                email = mail.address
+                try:
+                    await progress(f"inbox created · {provider_name}")
 
-                share_id = ""
-                note = "account ready"
-                if config.auto_import:
-                    result = await session.first_import(
-                        config.sample_wav, progress, app.cancel
+                    session = await EddieSession.signup(
+                        eddie_http,
+                        email,
+                        app.link,
+                        partial(mail.wait_for_code, cancel=app.cancel),
+                        config,
+                        progress,
+                        app.cancel,
                     )
-                    share_id = result["share_id"]
-                    note = "first import complete"
+                    await progress("signed in")
 
-                safe_add(app.store,
-                    email=email,
-                    password=mail.password,
-                    mail_token=mail.token,
-                    invite_url=app.link,
-                    status="imported" if config.auto_import else "signed_up",
-                    share_id=share_id,
-                )
-                await edit_card(
-                    chat_id,
-                    card_id,
-                    ui.result_card(index + 1, count, email, label, True, note, share_id),
-                )
-                return True, email, share_id
-            except StoppedError as exc:
-                note = str(exc)
-                if email:
+                    # Eddie caps free welcome credits per email domain. A capped
+                    # domain gets 0 balance and therefore no referral credit.
+                    workspace = await session._json("GET", "/api/credits/workspaces")
+                    results = workspace.get("results", {}) if isinstance(workspace, dict) else {}
+                    accounts = results.get("workspaces", []) if isinstance(results, dict) else []
+                    balance = accounts[0].get("balance") if accounts else None
+                    notice = results.get("grantNotice") or {}
+                    if not balance or notice.get("reason") == "domain_cap":
+                        domain = email.rsplit("@", 1)[-1]
+                        app.pool.mark_capped(email, provider_name)
+                        await progress(
+                            f"domain capped · {domain} · retry {attempt + 1}/{config.domain_retries}"
+                        )
+                        continue
+
+                    share_id = ""
+                    note = "account ready"
+                    if config.auto_import:
+                        result = await session.first_import(
+                            config.sample_wav, progress, app.cancel
+                        )
+                        share_id = result["share_id"]
+                        note = "first import complete"
+
                     safe_add(app.store,
                         email=email,
-                        password=mail.password if mail else "",
-                        mail_token=mail.token if mail else "",
+                        password=mail.password,
+                        mail_token=mail.token,
                         invite_url=app.link,
-                        status="stopped",
-                        error=note,
+                        status="imported" if config.auto_import else "signed_up",
+                        share_id=share_id,
                     )
-                await edit_card(
-                    chat_id,
-                    card_id,
-                    ui.result_card(index + 1, count, email or "—", label, False, note),
-                )
-                return False, email, note
-            except (EddieError, TempMailError, httpx.HTTPError) as exc:
-                note = str(exc)
-                log.exception("account worker failed")
-                if email:
-                    safe_add(app.store,
-                        email=email,
-                        password=mail.password if mail else "",
-                        mail_token=mail.token if mail else "",
-                        invite_url=app.link,
-                        status="failed",
-                        error=note,
+                    await edit_card(
+                        chat_id,
+                        card_id,
+                        ui.result_card(index + 1, count, email, label, True, note, share_id),
                     )
-                await edit_card(
-                    chat_id,
-                    card_id,
-                    ui.result_card(index + 1, count, email or "—", label, False, note),
-                )
-                return False, email, note
-            finally:
-                await mail_http.aclose()
-                await eddie_http.aclose()
+                    return True, email, share_id
+                except StoppedError as exc:
+                    note = str(exc)
+                    if email:
+                        safe_add(app.store,
+                            email=email,
+                            password=mail.password if mail else "",
+                            mail_token=mail.token if mail else "",
+                            invite_url=app.link,
+                            status="stopped",
+                            error=note,
+                        )
+                    await edit_card(
+                        chat_id,
+                        card_id,
+                        ui.result_card(index + 1, count, email or "—", label, False, note),
+                    )
+                    return False, email, note
+                except (EddieError, TempMailError, httpx.HTTPError) as exc:
+                    note = str(exc)
+                    log.exception("account worker failed")
+                    if email:
+                        safe_add(app.store,
+                            email=email,
+                            password=mail.password if mail else "",
+                            mail_token=mail.token if mail else "",
+                            invite_url=app.link,
+                            status="failed",
+                            error=note,
+                        )
+                    await edit_card(
+                        chat_id,
+                        card_id,
+                        ui.result_card(index + 1, count, email or "—", label, False, note),
+                    )
+                    return False, email, note
+                finally:
+                    await mail_http.aclose()
+                    await eddie_http.aclose()
+
+            note = f"no credited domain after {config.domain_retries} attempts"
+            await edit_card(
+                chat_id,
+                card_id,
+                ui.result_card(index + 1, count, email or "—", label, False, note),
+            )
+            return False, email, note
 
     results = await asyncio.gather(
         *(worker(index, card_id) for index, card_id in enumerate(card_ids)),

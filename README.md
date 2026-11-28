@@ -56,11 +56,26 @@ The bot accepts any of these forms and normalizes them into the right post-signi
 
 Eddie rejects audio with no speech (`Eddie found no speech in your audio`), so the bot ships a 59-second Windows-SAPI-generated spoken WAV at `assets/sample_speech.wav`.
 
+### Critical: per-domain welcome-credit cap
+
+Eddie limits free welcome credits **per email domain**. Once a domain's cap is reached, a new account can sign in and import but keeps a 0 balance:
+
+```json
+"grantNotice": {
+  "reason": "domain_cap",
+  "message": "Free welcome credits are limited for your organisation, so yours are on hold..."
+}
+```
+
+No referral credit is awarded for such an account. `euploading.com` (mail.tm's only domain) is capped. Boomlify issues addresses across a large rotating domain pool; a fresh domain returns 500 welcome credits, and after the first import the balance becomes **687** (500 − 63 import + 250 referral welcome) — confirming the referral was counted.
+
+The bot checks `/api/credits/workspaces` right after signup. A 0 balance or `domain_cap` marks that domain as capped and the worker retries with a new inbox/domain, up to `DOMAIN_RETRIES` (default 8). Only credited accounts are imported.
+
 ### Disposable mail and parallelism
 
-`mail.tm` is used: keyless API and its `euploading.com` domain is accepted by WorkOS and credited by Eddie. Its account endpoint is hard-limited to **one new inbox per 60 seconds per IP**. Other keyless providers were tested and rejected by Eddie's credit system (zero welcome balance), so mail.tm is the only provider used.
+`providers.py` exposes two keyless providers: Boomlify (many rotating domains, instant creation) and mail.tm (one capped domain, one inbox per 60s per IP). Boomlify is tried first; mail.tm is a fallback.
 
-To keep parallel processing, `pool.py` runs a background warmer that prepares inboxes one per minute and holds them ready. A batch waits only for its lanes to be prepared, then launches all account workers together — signup, OTP handling, and import run concurrently for 2–3 accounts.
+`pool.py` keeps ready inboxes and tracks capped domains. A batch launches all account workers together — signup, OTP handling, credit check, and import run concurrently for 2–3 accounts.
 
 ## Setup
 
@@ -110,7 +125,8 @@ Every command returns a bordered HTML card with monospaced `<code>` values, shad
 |---|---|
 | `bot.py` | Telegram handlers, keyboards, live card edits, parallel batch loop |
 | `ui.py` | HTML card layouts, progress bars, stage mapping |
-| `pool.py` | mail.tm inbox warmer and ready-inbox pool |
+| `providers.py` | Boomlify and mail.tm inbox providers |
+| `pool.py` | ready-inbox pool, capped-domain tracking |
 | `eddie.py` | Signup, invite normalization, first-import pipeline, polling, retries |
 | `tempmail.py` | mail.tm client and code polling |
 | `errors.py` | cooperative cancellation exception |

@@ -26,6 +26,8 @@ services:
         value: "true"
       - key: IMPORT_TIMEOUT
         value: "420"
+      - key: DOMAIN_RETRIES
+        value: "8"
 
 databases:
   - name: eddie-bot-db

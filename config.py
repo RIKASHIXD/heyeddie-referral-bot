@@ -71,6 +71,7 @@ class Config:
     parallel_workers: int = max(1, min(5, _int("PARALLEL_WORKERS", 3)))
     stagger: float = _float("STAGGER_SECONDS", 5.0)
     max_per_run: int = _int("MAX_ACCOUNTS_PER_RUN", 10)
+    domain_retries: int = _int("DOMAIN_RETRIES", 8)
 
     db_path: Path = ROOT / os.environ.get("DB_PATH", "data/accounts.db")
     sample_wav: Path = ROOT / os.environ.get("SAMPLE_WAV", "assets/sample_speech.wav")

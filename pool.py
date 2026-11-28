@@ -1,62 +1,83 @@
-"""Background inbox pool: works around mail.tm's 1-inbox-per-minute limit."""
+"""Ready-inbox pool with per-domain credit health tracking."""
 
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Callable, Awaitable
+from typing import Any, Awaitable, Callable
 
 import httpx
 
 from config import Config
 from errors import StoppedError
-from tempmail import TempMail, TempMailError
+from providers import PROVIDER_ORDER, create_provider
+from tempmail import TempMailError
 
 Progress = Callable[[int, int, str], Awaitable[None]]
+ReadyInbox = tuple[Any, httpx.AsyncClient, str]
 
 
 class InboxPool:
-    """Keeps ready mail.tm inboxes so account workers can run concurrently."""
-
     def __init__(self, config: Config):
         self.config = config
-        self.ready: list[tuple[TempMail, httpx.AsyncClient]] = []
+        self.ready: list[ReadyInbox] = []
         self.lock = asyncio.Lock()
         self.cancel = asyncio.Event()
+        self.capped_domains: set[str] = set()
+        self.disabled: set[str] = set()
 
     @property
     def size(self) -> int:
         return len(self.ready)
 
-    async def _make_one(self) -> tuple[TempMail, httpx.AsyncClient]:
-        while True:
-            if self.cancel.is_set():
-                raise StoppedError("stopped while preparing inbox pool")
-            client = httpx.AsyncClient(
-                timeout=30, headers={"User-Agent": self.config.user_agent}
-            )
-            mailbox = TempMail(client, self.config)
-            try:
-                address = await mailbox.create_inbox()
-                return mailbox, client
-            except TempMailError as exc:
-                await client.aclose()
-                if "429" not in str(exc):
-                    raise
-                await asyncio.sleep(62)
+    def mark_capped(self, email: str, provider: str) -> None:
+        if "@" in email:
+            self.capped_domains.add(email.rsplit("@", 1)[-1].lower())
+
+    def healthy(self) -> list[str]:
+        return [name for name in PROVIDER_ORDER if name not in self.disabled]
+
+    async def _make_one(self, name: str) -> ReadyInbox:
+        client = httpx.AsyncClient(
+            timeout=30, headers={"User-Agent": self.config.user_agent}
+        )
+        provider = create_provider(name, client, self.config)
+        try:
+            await provider.create_inbox()
+            return provider, client, name
+        except Exception:
+            await client.aclose()
+            raise
 
     async def fill(self, count: int, progress: Progress | None = None) -> None:
-        """Ensure at least `count` inboxes are ready (one per 60s from mail.tm)."""
         async with self.lock:
             while len(self.ready) < count:
-                mailbox, client = await self._make_one()
-                self.ready.append((mailbox, client))
-                if progress:
-                    await progress(len(self.ready), count, mailbox.address)
+                if self.cancel.is_set():
+                    raise StoppedError("stopped while preparing inbox pool")
+                names = self.healthy()[: count - len(self.ready)]
+                if not names:
+                    names = ["mailtm"]
+                results = await asyncio.gather(
+                    *(self._make_one(name) for name in names),
+                    return_exceptions=True,
+                )
+                for result in results:
+                    if isinstance(result, BaseException):
+                        continue
+                    self.ready.append(result)
+                    if progress:
+                        provider, _, _ = result
+                        await progress(len(self.ready), count, provider.address)
                 if len(self.ready) < count:
-                    await asyncio.sleep(62)
+                    await asyncio.sleep(2)
+
+    async def take(self, progress: Progress | None = None) -> ReadyInbox:
+        if not self.ready:
+            await self.fill(1, progress)
+        if not self.ready:
+            raise StoppedError("no prepared inbox available")
+        return self.ready.pop()
 
     async def warm_forever(self, target: int) -> None:
-        """Idle maintenance: keep the pool topped up between batches."""
         while not self.cancel.is_set():
             if self.size >= target:
                 await asyncio.sleep(10)
@@ -67,8 +88,3 @@ class InboxPool:
                 return
             except Exception:
                 await asyncio.sleep(30)
-
-    def take(self) -> tuple[TempMail, httpx.AsyncClient]:
-        if not self.ready:
-            raise StoppedError("no prepared inbox available")
-        return self.ready.pop()
