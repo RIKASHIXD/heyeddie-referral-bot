@@ -1,0 +1,34 @@
+services:
+  - type: worker
+    name: eddie-referral-bot
+    runtime: docker
+    plan: 0.5c-512mb
+    region: oregon
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ALLOWED_USER_IDS
+        sync: false
+      - key: REFERRAL_LINK
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: eddie-bot-db
+          property: connectionString
+      - key: PARALLEL_WORKERS
+        value: "3"
+      - key: STAGGER_SECONDS
+        value: "5"
+      - key: MAILTM_DOMAIN
+        value: euploading.com
+      - key: AUTO_IMPORT
+        value: "true"
+      - key: IMPORT_TIMEOUT
+        value: "420"
+
+databases:
+  - name: eddie-bot-db
+    plan: free
+    databaseName: eddiebot
+    user: eddiebot
