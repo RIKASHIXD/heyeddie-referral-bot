@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import random
+import string
+import time
 import uuid
 import wave
 from pathlib import Path
@@ -67,6 +70,14 @@ class EddieSession:
             raise StoppedError("stopped before signup")
         base = config.app_base
 
+        # Eddie's browser JS stamps an eddie_visitor_id cookie on every visit.
+        # Referral attribution may key off it together with eddie_ref.
+        visitor = (
+            f"eddie_{int(time.time() * 1000)}_"
+            + "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
+        )
+        http.cookies.set("eddie_visitor_id", visitor, domain=".heyeddie.ai")
+
         # "Open the link in a web browser" — the invite must be visited before signup.
         try:
             invite_response = await http.get(invite_url, follow_redirects=True)
@@ -82,6 +93,10 @@ class EddieSession:
         # eddie_ref cookie from /ref/<code> is actually consumed.
         try:
             await http.get(callback_url)
+            await http.post(
+                f"{base}/api/attribution/landing",
+                json={"href": effective_link, "referrer": None},
+            )
             await http.get(f"{base}/api/user-referrals/inviter")
         except httpx.HTTPError:
             pass
