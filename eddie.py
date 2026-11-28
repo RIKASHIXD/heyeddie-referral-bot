@@ -78,6 +78,14 @@ class EddieSession:
         if progress:
             await progress(f"invite opened · callback {callback_url.split('?', 1)[-1][:60]}")
 
+        # Mimic the browser JS on /new?ref=1 while still signed out, so the
+        # eddie_ref cookie from /ref/<code> is actually consumed.
+        try:
+            await http.get(callback_url)
+            await http.get(f"{base}/api/user-referrals/inviter")
+        except httpx.HTTPError:
+            pass
+
         csrf_response = await http.get(f"{base}/api/auth/csrf")
         if csrf_response.status_code != 200:
             raise EddieError(f"csrf fetch failed ({csrf_response.status_code})")
@@ -133,8 +141,12 @@ class EddieSession:
         if session.status_code != 200 or not session.json().get("user"):
             raise EddieError("session was not created after code exchange")
 
-        # Load the post-signin page so the invite attribution is registered.
+        # Load the post-signin page and fire the inviter call again after login.
         await http.get(callback_url)
+        try:
+            await http.get(f"{base}/api/user-referrals/inviter")
+        except httpx.HTTPError:
+            pass
         if progress:
             await progress("account created and signed in")
 

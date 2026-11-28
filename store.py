@@ -92,15 +92,23 @@ class SQLiteStore:
 
 class PostgresStore:
     def __init__(self, dsn: str):
-        import psycopg  # type: ignore
+        from psycopg_pool import ConnectionPool  # type: ignore
         from psycopg.rows import dict_row  # type: ignore
 
-        self.dsn = dsn
-        self.conn = psycopg.connect(dsn, autocommit=True, row_factory=dict_row)
+        # Render free Postgres closes idle connections. The pool checks and
+        # reopens them before every checkout instead of failing the request.
+        self.pool = ConnectionPool(
+            dsn,
+            min_size=1,
+            max_size=4,
+            kwargs={"autocommit": True, "row_factory": dict_row},
+            check=ConnectionPool.check_connection,
+            open=True,
+        )
         self._init()
 
     def _init(self) -> None:
-        with self.conn.cursor() as cur:
+        with self.pool.connection() as conn, conn.cursor() as cur:
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS settings (
@@ -123,13 +131,13 @@ class PostgresStore:
             )
 
     def get_setting(self, key: str, default: str = "") -> str:
-        with self.conn.cursor() as cur:
+        with self.pool.connection() as conn, conn.cursor() as cur:
             cur.execute("SELECT value FROM settings WHERE key = %s", (key,))
             row = cur.fetchone()
         return str(row["value"]) if row else default
 
     def set_setting(self, key: str, value: str) -> None:
-        with self.conn.cursor() as cur:
+        with self.pool.connection() as conn, conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO settings(key, value) VALUES(%s, %s) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -146,7 +154,7 @@ class PostgresStore:
         share_id: str = "",
         error: str = "",
     ) -> int:
-        with self.conn.cursor() as cur:
+        with self.pool.connection() as conn, conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO accounts(email, password, mail_token, invite_url, status, "
                 "share_id, error, completed_at) VALUES(%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP) "
@@ -156,21 +164,21 @@ class PostgresStore:
             return int(cur.fetchone()["id"])
 
     def recent(self, limit: int = 10) -> list[dict[str, Any]]:
-        with self.conn.cursor() as cur:
+        with self.pool.connection() as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT * FROM accounts ORDER BY id DESC LIMIT %s", (limit,)
             )
             return [dict(row) for row in cur.fetchall()]
 
     def counts(self) -> dict[str, int]:
-        with self.conn.cursor() as cur:
+        with self.pool.connection() as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT status, COUNT(*) AS n FROM accounts GROUP BY status"
             )
             return {row["status"]: int(row["n"]) for row in cur.fetchall()}
 
     def successful_count(self) -> int:
-        with self.conn.cursor() as cur:
+        with self.pool.connection() as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT COUNT(*) AS n FROM accounts WHERE status = 'imported'"
             )

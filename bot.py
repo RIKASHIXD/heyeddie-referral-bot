@@ -81,6 +81,14 @@ def link_label(link: str) -> str:
     return (parsed.netloc + parsed.path)[:30] or "no link"
 
 
+def safe_add(store: Store, **kwargs: object) -> None:
+    """DB bookkeeping must never flip a finished account into 'failed'."""
+    try:
+        store.add_account(**kwargs)  # type: ignore[arg-type]
+    except Exception:
+        log.exception("database write failed")
+
+
 async def send_html(chat_id: int, text: str, keyboard: InlineKeyboardMarkup | None = None) -> Message | None:
     if bot is None:
         return None
@@ -209,7 +217,7 @@ async def run_batch(app: App, chat_id: int, count: int) -> None:
                     share_id = result["share_id"]
                     note = "first import complete"
 
-                app.store.add_account(
+                safe_add(app.store,
                     email=email,
                     password=mail.password,
                     mail_token=mail.token,
@@ -226,7 +234,7 @@ async def run_batch(app: App, chat_id: int, count: int) -> None:
             except StoppedError as exc:
                 note = str(exc)
                 if email:
-                    app.store.add_account(
+                    safe_add(app.store,
                         email=email,
                         password=mail.password if mail else "",
                         mail_token=mail.token if mail else "",
@@ -244,7 +252,7 @@ async def run_batch(app: App, chat_id: int, count: int) -> None:
                 note = str(exc)
                 log.exception("account worker failed")
                 if email:
-                    app.store.add_account(
+                    safe_add(app.store,
                         email=email,
                         password=mail.password if mail else "",
                         mail_token=mail.token if mail else "",
@@ -266,7 +274,14 @@ async def run_batch(app: App, chat_id: int, count: int) -> None:
         *(worker(index, card_id) for index, card_id in enumerate(card_ids)),
         return_exceptions=True,
     )
-    done = sum(1 for result in results if isinstance(result, tuple) and result[0])
+    done = 0
+    for result in results:
+        if isinstance(result, BaseException):
+            log.exception("worker raised: %s", result)
+            await send_html(chat_id, ui.error_card("WORKER ERROR", str(result)[:200]))
+            continue
+        if isinstance(result, tuple) and result[0]:
+            done += 1
     failed = len(results) - done
     app.running = False
     await send_html(chat_id, ui.finished_card(done, failed))
