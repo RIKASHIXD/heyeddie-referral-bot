@@ -11,7 +11,7 @@ from store import Store
 
 
 async def create_one(index: int, pool: InboxPool, store: Store) -> tuple[int, str, str]:
-    mail, mail_http = pool.take()
+    mail, mail_http, _provider_name = await pool.take()
     eddie_http = httpx.AsyncClient(
         timeout=30,
         headers={"User-Agent": config.user_agent},

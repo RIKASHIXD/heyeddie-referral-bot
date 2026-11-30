@@ -49,7 +49,9 @@ def stage_from_text(text: str) -> int:
     lowered = text.lower()
     if "invite opened" in lowered or "inbox" in lowered:
         return 0
-    if "code requested" in lowered:
+    # "code re-requested" does not contain the literal substring "code requested"
+    # because of the hyphen, so check both forms explicitly.
+    if "code requested" in lowered or "code re-requested" in lowered:
         return 1
     if "code received" in lowered:
         return 2
@@ -215,6 +217,112 @@ def accounts_card(rows: list[dict[str, object]]) -> str:
         lines.append("┃  " + _SEP[2:])
     lines.append(_BOT)
     return "\n".join(lines)
+
+
+_STATUS_ICON: dict[str, str] = {
+    "queued":         "⏳",
+    "starting":       "🔄",
+    "inbox":          "📥",
+    "code":           "🔑",
+    "signed_up":      "🔓",
+    "imported":       "✅",
+    "failed":         "❌",
+    "stopped":        "⏹",
+    "domain_capped":  "🚫",
+}
+
+_ROW_STATUS_ORDER: tuple[str, ...] = (
+    "queued", "starting", "inbox", "code", "signed_up",
+    "domain_capped", "imported", "failed", "stopped",
+)
+
+
+def live_card(state: dict[str, object]) -> str:
+    """One live message containing every worker in the batch.
+
+    The bot sends this once and edits it inline, so a run produces a fixed
+    number of Telegram messages regardless of how many accounts are queued.
+    This avoids the flood-wait that one message per worker would trigger.
+    """
+    count = int(state.get("count", 0))
+    workers = int(state.get("workers", 0))
+    label = str(state.get("label", ""))
+    rows = list(state.get("rows", []))  # type: ignore[arg-type]
+    pool_ready = int(state.get("pool_ready", 0))
+    pool_total = int(state.get("pool_total", count))
+    pool_email = str(state.get("pool_email", ""))
+
+    lines: list[str] = [
+        _header("BATCH IN PROGRESS"),
+        f"┃  link   {code(label)}",
+        f"┃  total  {bold(count)} accounts · {bold(workers)} lanes",
+    ]
+
+    # Pool preparation is shown until all inboxes are ready. Once the workers
+    # are running, the per-row inbox-created icon is enough signal.
+    if pool_total > 0 and pool_ready < pool_total:
+        pct = round(pool_ready * 100 / pool_total)
+        lines.append(_MID)
+        lines.append(
+            f"┃  pool   {code(bar(pct, 18))}  "
+            f"{bold(f'{pool_ready}/{pool_total}')} inboxes"
+        )
+        if pool_email:
+            lines.append(f"┃  latest {code(pool_email)}")
+
+    # Account rows. Each row produces one or two text lines depending on
+    # whether it carries a detail / share id / error string.
+    lines.append(_MID)
+    for row in rows:  # type: ignore[union-attr]
+        lines.extend(_format_live_row(row))
+
+    # Footer: aggregated stats and a single progress bar.
+    imported = sum(1 for r in rows if isinstance(r, dict) and r.get("status") == "imported")
+    failed = sum(1 for r in rows if isinstance(r, dict) and r.get("status") == "failed")
+    stopped = sum(1 for r in rows if isinstance(r, dict) and r.get("status") == "stopped")
+    queued = count - imported - failed - stopped
+    pct = round(imported * 100 / max(1, count))
+    lines.append(_MID)
+    lines.append(
+        f"┃  done   {code(bar(pct, 18))}  {bold(f'{pct}%')} · "
+        f"{bold(imported)} ok · {bold(failed)} fail · {bold(queued)} wait"
+        + (f" · {bold(stopped)} stop" if stopped else "")
+    )
+    lines.append(_BOT)
+    return "\n".join(lines)
+
+
+def _format_live_row(row: dict[str, object]) -> list[str]:
+    """Render one worker row as 1 line of header + (optionally) 1 line of detail."""
+    icon = _STATUS_ICON.get(str(row.get("status", "queued")), "·")
+    pos = int(row.get("index", 0))
+    email = str(row.get("email") or "—")
+    detail = str(row.get("detail") or "")
+    share_id = str(row.get("share_id") or "")
+    error = str(row.get("error") or "")
+    status = str(row.get("status", "queued"))
+
+    head = f"┃  {icon}  {bold(f'#{pos:02d}')}  {code(email[:23])}"
+
+    sub_parts: list[str] = []
+    if status == "imported":
+        if share_id:
+            sub_parts.append(f"share {code(share_id[:18])}")
+        if detail:
+            sub_parts.append(f"<i>{esc(detail[:32])}</i>")
+    elif status in ("failed", "stopped"):
+        if error:
+            sub_parts.append(f"<code>{esc(error[:34])}</code>")
+        if detail and detail != error:
+            sub_parts.append(f"<i>{esc(detail[:32])}</i>")
+    elif status == "domain_capped":
+        sub_parts.append(f"<i>{esc(detail[:34])}</i>")
+    elif detail:
+        sub_parts.append(f"<i>{esc(detail[:34])}</i>")
+
+    if sub_parts:
+        return [head, f"┃        {' · '.join(sub_parts)}"]
+    return [head]  # type: ignore[list-item] 
 
 
 def progress_card(

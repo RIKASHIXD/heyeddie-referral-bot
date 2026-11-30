@@ -148,12 +148,22 @@ class EddieSession:
                 "redirect": "false",
             },
         )
-        payload = verify.json() if verify.headers.get("content-type", "").startswith("application/json") else {}
-        if verify.status_code != 200 or payload.get("error"):
+        payload: dict[str, Any] = {}
+        if verify.headers.get("content-type", "").startswith("application/json"):
+            try:
+                payload = verify.json() if verify.content else {}
+            except ValueError:
+                payload = {}
+        if verify.status_code != 200 or (isinstance(payload, dict) and payload.get("error")):
             raise EddieError(f"code exchange failed ({verify.status_code}): {payload or verify.text[:200]}")
 
         session = await http.get(f"{base}/api/auth/session")
-        if session.status_code != 200 or not session.json().get("user"):
+        session_payload: dict[str, Any] = {}
+        try:
+            session_payload = session.json() if session.content else {}
+        except ValueError:
+            session_payload = {}
+        if session.status_code != 200 or not (isinstance(session_payload, dict) and session_payload.get("user")):
             raise EddieError("session was not created after code exchange")
 
         # Load the post-signin page and fire the inviter call again after login.
@@ -181,6 +191,21 @@ class EddieSession:
             return response.json()
         except ValueError:
             return {}
+
+    async def credit_state(self) -> dict[str, Any]:
+        """Return the workspaces envelope and grant notice from /api/credits/workspaces.
+
+        Shape matches Eddie's response: {"workspaces": [..], "grantNotice": {...}}.
+        Empty dict on transient parse failure so the caller can fall back without
+        crashing the worker on a half-rendered JSON document.
+        """
+        data = await self._json("GET", "/api/credits/workspaces")
+        if not isinstance(data, dict):
+            return {}
+        results = data.get("results", data)
+        if not isinstance(results, dict):
+            return {}
+        return results
 
     async def personal_workspace_id(self) -> str:
         data = await self._json("GET", "/api/credits/workspaces")
@@ -211,10 +236,13 @@ class EddieSession:
         if not sample_path.exists():
             raise EddieError(f"sample audio is missing: {sample_path}")
 
-        with wave.open(str(sample_path), "rb") as wav:
-            rate = wav.getframerate()
-            frames = wav.getnframes()
-            duration = frames / rate if rate else 1.0
+        try:
+            with wave.open(str(sample_path), "rb") as wav:
+                rate = wav.getframerate()
+                frames = wav.getnframes()
+                duration = frames / rate if rate else 1.0
+        except (wave.Error, EOFError, ValueError) as exc:
+            raise EddieError(f"sample audio is unreadable: {exc}") from exc
         size = sample_path.stat().st_size
         filename = sample_path.name
 
@@ -296,6 +324,11 @@ class EddieSession:
         if put.status_code >= 400:
             raise EddieError(f"audio upload returned {put.status_code}: {put.text[:200]}")
         etag = put.headers.get("ETag", "").strip('"')
+        if not etag:
+            raise EddieError(
+                f"audio upload succeeded but S3 returned no ETag "
+                f"(headers: {dict(put.headers)!r})"
+            )
 
         finished = await self._json(
             "POST",

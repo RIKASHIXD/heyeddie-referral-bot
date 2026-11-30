@@ -10,7 +10,6 @@ import httpx
 from config import Config
 from errors import StoppedError
 from providers import PROVIDER_ORDER, create_provider
-from tempmail import TempMailError
 
 Progress = Callable[[int, int, str], Awaitable[None]]
 ReadyInbox = tuple[Any, httpx.AsyncClient, str]
@@ -78,13 +77,19 @@ class InboxPool:
         return self.ready.pop()
 
     async def warm_forever(self, target: int) -> None:
-        while not self.cancel.is_set():
+        # Stays alive across stop/run cycles: when cancel is set, just waits
+        # for it to clear so the pool warms again for the next batch.
+        while True:
+            if self.cancel.is_set():
+                await asyncio.sleep(2)
+                continue
             if self.size >= target:
                 await asyncio.sleep(10)
                 continue
             try:
                 await self.fill(target)
             except StoppedError:
-                return
+                # Cancel flipped mid-fill: pause and re-check next tick.
+                await asyncio.sleep(2)
             except Exception:
                 await asyncio.sleep(30)

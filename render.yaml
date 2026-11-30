@@ -1,9 +1,26 @@
+# Render.com infrastructure for the Eddie referral bot.
+#
+# Tuned for Render's "Scale" (Standard) plan — 1 CPU / 2 GB RAM. The bot is
+# a long-running worker (aiogram long-poll), not an HTTP service, so we keep
+# it on `type: worker`. Workers can't auto-scale on Render.com, so we tune
+# upwards in capacity and PARALLEL_WORKERS instead.
+#
+# Notes:
+#  - `standard` plan keeps the service always on (Free tier suspends).
+#  - Postgres moves to `standard` so it doesn't expire after 90 days like the
+#    free tier, and gets daily snapshots.
+#  - `PYTHONUNBUFFERED=1` mirrors the Dockerfile so logs flush in real time.
+#  - `LOG_LEVEL=INFO` is consumed by bot.py to override the root logger
+#    in production without code changes.
+
 services:
   - type: worker
     name: eddie-referral-bot
     runtime: docker
-    plan: 0.5c-512mb
+    plan: standard
     region: oregon
+    branch: master
+    autoDeploy: true
     dockerfilePath: ./Dockerfile
     envVars:
       - key: BOT_TOKEN
@@ -16,21 +33,31 @@ services:
         fromDatabase:
           name: eddie-bot-db
           property: connectionString
+      # Standard plan comfortably runs 5 concurrent lanes.
       - key: PARALLEL_WORKERS
-        value: "3"
-      - key: STAGGER_SECONDS
         value: "5"
+      # Tighten stagger to use the extra capacity without hitting provider
+      # rate limits (mail.tm inboxes are 1/min/IP).
+      - key: STAGGER_SECONDS
+        value: "4"
       - key: MAILTM_DOMAIN
         value: euploading.com
       - key: AUTO_IMPORT
         value: "true"
       - key: IMPORT_TIMEOUT
         value: "420"
+      # The free Postgres tier used to cap this because records rotated
+      # every 90 days; paid plan keeps full history.
       - key: DOMAIN_RETRIES
-        value: "8"
+        value: "10"
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: LOG_LEVEL
+        value: "INFO"
 
 databases:
   - name: eddie-bot-db
-    plan: free
+    plan: standard
+    region: oregon
     databaseName: eddiebot
     user: eddiebot

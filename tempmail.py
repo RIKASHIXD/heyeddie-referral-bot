@@ -6,7 +6,6 @@ import asyncio
 import re
 import string
 import secrets
-from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -57,7 +56,9 @@ class TempMail:
             members = data.get("hydra:member", []) if isinstance(data, dict) else []
             if not members:
                 raise TempMailError("mail.tm returned no domains")
-            domain = members[0]["domain"]
+            domain = str(members[0].get("domain", "") or "") if isinstance(members[0], dict) else ""
+            if not domain:
+                raise TempMailError("mail.tm domain entry has no usable domain field")
 
         alphabet = string.ascii_lowercase + string.digits
         local = "eddie" + "".join(secrets.choice(alphabet) for _ in range(10))

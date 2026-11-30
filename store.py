@@ -35,6 +35,8 @@ class SQLiteStore:
                 created_at TEXT DEFAULT (datetime('now')),
                 completed_at TEXT
             );
+            CREATE INDEX IF NOT EXISTS idx_accounts_status_completed
+                ON accounts(status, completed_at);
             """
         )
         self.conn.commit()

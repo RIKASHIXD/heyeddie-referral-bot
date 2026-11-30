@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 from functools import partial
 from urllib.parse import urlparse
@@ -20,10 +21,11 @@ from eddie import EddieError, EddieSession
 from errors import StoppedError
 from pool import InboxPool
 from store import Store
-from tempmail import TempMail, TempMailError
+from tempmail import TempMailError
 
+_LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
 logging.basicConfig(
-    level=logging.INFO,
+    level=getattr(logging, _LOG_LEVEL, logging.INFO),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 log = logging.getLogger("eddie-bot")
@@ -89,6 +91,102 @@ def safe_add(store: Store, **kwargs: object) -> None:
         log.exception("database write failed")
 
 
+class BatchLive:
+    """A single Telegram message showing every worker in a batch.
+
+    Sending a card per account triggers Telegram flood-wait on big runs. By
+    sending one live card and editing it in-place we keep the total
+    message count for a batch to a fixed constant (start + finish) no
+    matter how many accounts the user queues.
+
+    Edits are throttled (min interval) so multiple workers updating their
+    rows don't hammer Telegram's edit rate limit.
+    """
+
+    # Telegram recomputes a per-message edit window after the first few
+    # edits; one render per second stays well under it.
+    MIN_EDIT_INTERVAL = 1.0
+
+    def __init__(self, chat_id: int, msg_id: int, count: int, workers: int, label: str) -> None:
+        self.chat_id = chat_id
+        self.msg_id = msg_id
+        self.state: dict[str, object] = {
+            "count": count,
+            "workers": workers,
+            "label": label,
+            "rows": [
+                {
+                    "index": i + 1,
+                    "status": "queued",
+                    "email": "",
+                    "detail": "",
+                    "share_id": "",
+                    "error": "",
+                }
+                for i in range(count)
+            ],
+            "pool_ready": 0,
+            "pool_total": count,
+            "pool_email": "",
+        }
+        self._lock = asyncio.Lock()
+        self._last_render = 0.0
+
+    async def update_pool(self, ready: int, total: int, latest_email: str) -> None:
+        async with self._lock:
+            self.state["pool_ready"] = ready
+            self.state["pool_total"] = total
+            self.state["pool_email"] = latest_email
+            await self._render_locked()
+
+    async def update_worker(self, index: int, **fields: str) -> None:
+        """`index` is 1-based; partial updates are merged into the row."""
+        async with self._lock:
+            rows = self.state["rows"]  # type: ignore[assignment]
+            if not isinstance(rows, list) or not (1 <= index <= len(rows)):
+                return
+            row = rows[index - 1]
+            if isinstance(row, dict):
+                row.update(fields)
+            await self._render_locked()
+
+    async def flush(self) -> None:
+        """Render the final state, ignoring the throttle.
+
+        Called once after every worker has settled so the last update is
+        reflected in Telegram even when the throttle would have suppressed
+        the last scheduled render.
+        """
+        async with self._lock:
+            try:
+                await edit_card(
+                    self.chat_id,
+                    self.msg_id,
+                    ui.live_card(self.state),
+                    stop_keyboard(),
+                )
+                self._last_render = asyncio.get_running_loop().time()
+            except Exception as exc:
+                log.warning("batch live flush failed: %s", exc)
+
+    async def _render_locked(self) -> None:
+        # Caller must hold self._lock.
+        loop = asyncio.get_running_loop()
+        wait = self.MIN_EDIT_INTERVAL - (loop.time() - self._last_render)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        try:
+            await edit_card(
+                self.chat_id,
+                self.msg_id,
+                ui.live_card(self.state),
+                stop_keyboard(),
+            )
+            self._last_render = loop.time()
+        except Exception as exc:
+            log.warning("batch live edit failed: %s", exc)
+
+
 async def send_html(chat_id: int, text: str, keyboard: InlineKeyboardMarkup | None = None) -> Message | None:
     if bot is None:
         return None
@@ -112,81 +210,113 @@ async def edit_card(chat_id: int, message_id: int, text: str, keyboard: InlineKe
             reply_markup=keyboard,
         )
     except TelegramBadRequest as exc:
-        if "message is not modified" not in str(exc).lower():
-            raise
+        # Telegram sometimes raises benign errors when a card was edited
+        # in-place to the same content, the source message was deleted, or
+        # we raced with another live update. None of them should crash a
+        # worker — the next progress tick will continue updating.
+        message = str(exc).lower()
+        benign = (
+            "message is not modified",
+            "message to edit not found",
+            "message can't be edited",
+            "chat not found",
+            "message identifier is not specified",
+        )
+        if any(token in message for token in benign):
+            return
+        log.warning("edit_message_text failed: %s", exc)
 
 
 async def run_batch(app: App, chat_id: int, count: int) -> None:
-    if app.running:
-        await send_html(chat_id, ui.error_card("BUSY", "a batch is already running"))
-        return
-    if not app.link:
-        await send_html(
+    """Run a batch and edit one Telegram message with all worker progress.
+
+    Sending a card per account triggers Telegram flood-wait when the count
+    is high. Instead we send ONE live message, update individual rows as
+    workers progress, and finish with a single summary. Total Telegram
+    messages is fixed at two (start + finish) regardless of how big the
+    batch is.
+    """
+    log.info("run_batch requested: chat=%s count=%s link=%s", chat_id, count, bool(app.link))
+    async with app.lock:
+        if app.running:
+            await send_html(chat_id, ui.error_card("BUSY", "a batch is already running"))
+            return
+        if not app.link:
+            await send_html(
+                chat_id,
+                ui.error_card("NO LINK", "set a referral link first with /setlink"),
+            )
+            return
+
+        app.running = True
+        app.cancel.clear()
+        app.pool.cancel.clear()
+        label = link_label(app.link)
+
+        # One live message for the entire batch — all worker progress lives
+        # in this card and is edited in place.
+        initial = await send_html(
             chat_id,
-            ui.error_card("NO LINK", "set a referral link first with /setlink"),
-        )
-        return
-
-    app.running = True
-    app.cancel.clear()
-    app.pool.cancel.clear()
-    semaphore = asyncio.Semaphore(config.parallel_workers)
-    label = link_label(app.link)
-
-    pool_message = await send_html(
-        chat_id, ui.pool_card(0, count, ""), stop_keyboard()
-    )
-    pool_id = pool_message.message_id if pool_message else 0
-
-    async def pool_progress(ready: int, total: int, email: str) -> None:
-        if app.cancel.is_set():
-            raise StoppedError("stopped while preparing inboxes")
-        await edit_card(
-            chat_id, pool_id, ui.pool_card(ready, total, email), stop_keyboard()
-        )
-
-    try:
-        await app.pool.fill(count, pool_progress)
-    except StoppedError:
-        app.running = False
-        await send_html(chat_id, ui.stopped_card())
-        return
-
-    card_ids: list[int] = []
-    for index in range(count):
-        message = await send_html(
-            chat_id,
-            ui.progress_card(index + 1, count, "waiting for lane…", label, 0, "queued", "queued"),
+            ui.live_card({
+                "count": count,
+                "workers": config.parallel_workers,
+                "label": label,
+                "rows": [
+                    {
+                        "index": i + 1,
+                        "status": "queued",
+                        "email": "",
+                        "detail": "",
+                        "share_id": "",
+                        "error": "",
+                    }
+                    for i in range(count)
+                ],
+                "pool_ready": 0,
+                "pool_total": count,
+                "pool_email": "",
+            }),
             stop_keyboard(),
         )
-        if message:
-            card_ids.append(message.message_id)
-        await asyncio.sleep(0.2)
+        if not initial:
+            app.running = False
+            return
+        live = BatchLive(
+            chat_id, initial.message_id, count, config.parallel_workers, label
+        )
 
-    await send_html(chat_id, ui.started_card(count, config.parallel_workers))
+        async def pool_progress(ready: int, total: int, email: str) -> None:
+            if app.cancel.is_set():
+                raise StoppedError("stopped while preparing inboxes")
+            await live.update_pool(ready, total, email)
 
-    async def worker(index: int, card_id: int) -> tuple[bool, str, str]:
+        try:
+            await app.pool.fill(count, pool_progress)
+        except StoppedError:
+            await live.flush()
+            app.running = False
+            await send_html(chat_id, ui.stopped_card())
+            return
+
+    semaphore = asyncio.Semaphore(config.parallel_workers)
+
+    async def worker(index: int) -> tuple[bool, str, str]:
         async with semaphore:
             await asyncio.sleep(index * config.stagger)
             if app.cancel.is_set():
                 raise StoppedError("stopped before start")
 
             email = ""
-            stage = 0
-            detail = "preparing"
 
             async def progress(text: str) -> None:
-                nonlocal stage, detail
+                # Mid-flight updates only change the `detail` column. Status
+                # transitions (inbox / signed_up / imported / failed /
+                # stopped) only happen at well-defined milestones — this
+                # keeps the icon-per-row semantics clean and avoids the
+                # throttled re-renders flipping back and forth.
                 if app.cancel.is_set():
                     raise StoppedError("stopped at checkpoint")
-                detail = text
-                stage = max(stage, ui.stage_from_text(text))
-                await edit_card(
-                    chat_id,
-                    card_id,
-                    ui.progress_card(index + 1, count, email or "…", label, stage, detail),
-                    stop_keyboard(),
-                )
+                await live.update_worker(index, detail=text)
 
             for attempt in range(config.domain_retries):
                 mail, mail_http, provider_name = await app.pool.take()
@@ -197,7 +327,10 @@ async def run_batch(app: App, chat_id: int, count: int) -> None:
                 )
                 email = mail.address
                 try:
-                    await progress(f"inbox created · {provider_name}")
+                    await live.update_worker(
+                        index, status="inbox", email=email,
+                        detail=f"created via {provider_name}",
+                    )
 
                     session = await EddieSession.signup(
                         eddie_http,
@@ -208,20 +341,25 @@ async def run_batch(app: App, chat_id: int, count: int) -> None:
                         progress,
                         app.cancel,
                     )
-                    await progress("signed in")
+                    await live.update_worker(
+                        index, status="signed_up", email=email,
+                        detail="account ready",
+                    )
 
                     # Eddie caps free welcome credits per email domain. A capped
                     # domain gets 0 balance and therefore no referral credit.
-                    workspace = await session._json("GET", "/api/credits/workspaces")
-                    results = workspace.get("results", {}) if isinstance(workspace, dict) else {}
-                    accounts = results.get("workspaces", []) if isinstance(results, dict) else []
+                    credit = await session.credit_state()
+                    accounts = credit.get("workspaces", []) if isinstance(credit, dict) else []
                     balance = accounts[0].get("balance") if accounts else None
-                    notice = results.get("grantNotice") or {}
+                    notice = credit.get("grantNotice") or {}
                     if not balance or notice.get("reason") == "domain_cap":
                         domain = email.rsplit("@", 1)[-1]
                         app.pool.mark_capped(email, provider_name)
-                        await progress(
-                            f"domain capped · {domain} · retry {attempt + 1}/{config.domain_retries}"
+                        await live.update_worker(
+                            index,
+                            status="domain_capped",
+                            email=email,
+                            detail=f"{domain} · attempt {attempt + 1}/{config.domain_retries}",
                         )
                         continue
 
@@ -242,10 +380,12 @@ async def run_batch(app: App, chat_id: int, count: int) -> None:
                         status="imported" if config.auto_import else "signed_up",
                         share_id=share_id,
                     )
-                    await edit_card(
-                        chat_id,
-                        card_id,
-                        ui.result_card(index + 1, count, email, label, True, note, share_id),
+                    await live.update_worker(
+                        index,
+                        status="imported",
+                        email=email,
+                        share_id=share_id,
+                        detail=note,
                     )
                     return True, email, share_id
                 except StoppedError as exc:
@@ -253,16 +393,14 @@ async def run_batch(app: App, chat_id: int, count: int) -> None:
                     if email:
                         safe_add(app.store,
                             email=email,
-                            password=mail.password if mail else "",
-                            mail_token=mail.token if mail else "",
+                            password=mail.password,
+                            mail_token=mail.token,
                             invite_url=app.link,
                             status="stopped",
                             error=note,
                         )
-                    await edit_card(
-                        chat_id,
-                        card_id,
-                        ui.result_card(index + 1, count, email or "—", label, False, note),
+                    await live.update_worker(
+                        index, status="stopped", email=email, error=note,
                     )
                     return False, email, note
                 except (EddieError, TempMailError, httpx.HTTPError) as exc:
@@ -271,16 +409,14 @@ async def run_batch(app: App, chat_id: int, count: int) -> None:
                     if email:
                         safe_add(app.store,
                             email=email,
-                            password=mail.password if mail else "",
-                            mail_token=mail.token if mail else "",
+                            password=mail.password,
+                            mail_token=mail.token,
                             invite_url=app.link,
                             status="failed",
                             error=note,
                         )
-                    await edit_card(
-                        chat_id,
-                        card_id,
-                        ui.result_card(index + 1, count, email or "—", label, False, note),
+                    await live.update_worker(
+                        index, status="failed", email=email, error=note,
                     )
                     return False, email, note
                 finally:
@@ -288,17 +424,19 @@ async def run_batch(app: App, chat_id: int, count: int) -> None:
                     await eddie_http.aclose()
 
             note = f"no credited domain after {config.domain_retries} attempts"
-            await edit_card(
-                chat_id,
-                card_id,
-                ui.result_card(index + 1, count, email or "—", label, False, note),
+            await live.update_worker(
+                index, status="failed", email=email, error=note,
             )
             return False, email, note
 
     results = await asyncio.gather(
-        *(worker(index, card_id) for index, card_id in enumerate(card_ids)),
+        *(worker(i + 1) for i in range(count)),
         return_exceptions=True,
     )
+    # Force a final render so the last row updates are visible even if the
+    # throttle window covered them.
+    await live.flush()
+
     done = 0
     for result in results:
         if isinstance(result, BaseException):
@@ -309,6 +447,7 @@ async def run_batch(app: App, chat_id: int, count: int) -> None:
             done += 1
     failed = len(results) - done
     app.running = False
+    log.info("run_batch finished: done=%s failed=%s total=%s", done, failed, len(results))
     await send_html(chat_id, ui.finished_card(done, failed))
 
 
@@ -372,10 +511,16 @@ def build_dispatcher(app: App) -> Dispatcher:
         if not app.allowed(message.from_user.id if message.from_user else None):
             return
         parts = (message.text or "").split(maxsplit=1)
-        if len(parts) < 2 or "heyeddie.ai" not in parts[1]:
+        if len(parts) < 2:
             await send_html(
                 message.chat.id,
                 ui.error_card("BAD LINK", "usage: /setlink https://app.heyeddie.ai/invite/…"),
+            )
+            return
+        if "heyeddie.ai" not in parts[1]:
+            await send_html(
+                message.chat.id,
+                ui.error_card("BAD LINK", "link must reference https://…heyeddie.ai"),
             )
             return
         app.link = parts[1].strip().rstrip(".,")
@@ -410,7 +555,13 @@ def build_dispatcher(app: App) -> Dispatcher:
         await callback.answer()
         if not app.allowed(callback.from_user.id) or callback.message is None:
             return
-        count = max(1, min(int(callback.data.split(":")[1]), config.max_per_run, 10))
+        try:
+            raw = callback.data.split(":", 1)[1]
+        except (ValueError, IndexError):
+            return
+        if not raw.isdigit():
+            return
+        count = max(1, min(int(raw), config.max_per_run, 10))
         await run_batch(app, callback.message.chat.id, count)
 
     @dp.callback_query(F.data == "stop")
@@ -447,8 +598,13 @@ def build_dispatcher(app: App) -> Dispatcher:
         if not app.allowed(message.from_user.id if message.from_user else None):
             return
         text = (message.text or "").strip()
-        if "heyeddie.ai" in text and text.startswith("http"):
-            await cmd_setlink(message)
+        # A pasted invite link should set the active referral link even when
+        # the user omits the /setlink prefix. cmd_setlink assumes that prefix
+        # is present in its split, so we duplicate the storage logic here.
+        if text.startswith("http") and "heyeddie.ai" in text:
+            app.link = text.rstrip("., ")
+            app.store.set_setting("referral_link", app.link)
+            await send_html(message.chat.id, ui.link_card(app.link), main_keyboard())
             return
         await send_html(message.chat.id, ui.error_card("UNKNOWN", "send /help for the command list"))
 
