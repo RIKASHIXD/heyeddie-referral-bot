@@ -19,7 +19,7 @@ services:
     runtime: docker
     plan: standard
     region: oregon
-    branch: master
+    branch: main
     autoDeploy: true
     dockerfilePath: ./Dockerfile
     envVars:
