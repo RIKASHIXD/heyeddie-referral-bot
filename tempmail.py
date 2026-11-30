@@ -26,7 +26,8 @@ class TempMail:
     def __init__(self, client: httpx.AsyncClient, config: Config, domain: str | None = None):
         self.client = client
         self.config = config
-        self.domain_override = domain or config.mailtm_domain
+        self.domain_override = config.mailtm_domain if domain is None else domain
+        self.base = config.mailtm_base
         self.address = ""
         self.password = ""
         self.token = ""
@@ -34,9 +35,7 @@ class TempMail:
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         try:
-            response = await self.client.request(
-                method, self.config.mailtm_base + path, **kwargs
-            )
+            response = await self.client.request(method, self.base + path, **kwargs)
         except httpx.HTTPError as exc:
             raise TempMailError(f"mail.tm network error: {exc}") from exc
         if response.status_code >= 400:
@@ -146,3 +145,20 @@ class TempMail:
             await asyncio.sleep(pause)
 
         raise TempMailError("no six-digit code arrived before the timeout")
+
+
+class MailGw(TempMail):
+    """mail.gw - a mail.tm clone running the same API with its own domain pool.
+
+    It refuses connections from some datacenter IP ranges, so it is used as a
+    late fallback: if the host is unreachable the pool parks it.
+    """
+
+    label = "mailgw"
+    API = "https://api.mail.gw"
+
+    def __init__(self, client: httpx.AsyncClient, config: Config):
+        # An empty domain forces the API domain lookup instead of the
+        # mail.tm-specific override.
+        super().__init__(client, config, domain="")
+        self.base = self.API

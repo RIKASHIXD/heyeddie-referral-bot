@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
 import httpx
@@ -11,6 +13,8 @@ from config import Config
 from errors import StoppedError
 from providers import PROVIDER_ORDER, create_provider
 from tempmail import TempMailError
+
+log = logging.getLogger("eddie-bot.pool")
 
 Progress = Callable[[int, int, str], Awaitable[None]]
 ReadyInbox = tuple[Any, httpx.AsyncClient, str]
@@ -27,8 +31,13 @@ class InboxPool:
         self.lock = asyncio.Lock()
         self.cancel = asyncio.Event()
         self.capped_domains: set[str] = set()
+        # Domains this process already used. Eddie pays the welcome credits
+        # once per domain, so providers prefer a domain nobody used yet.
+        self.used_domains: set[str] = set()
         self.disabled: set[str] = set()
         self.failures: dict[str, int] = {}
+        # Providers that are out of quota are parked until the given moment.
+        self.parked: dict[str, datetime] = {}
         self._rotation = 0
 
     @property
@@ -40,7 +49,23 @@ class InboxPool:
             self.capped_domains.add(email.rsplit("@", 1)[-1].lower())
 
     def healthy(self) -> list[str]:
-        return [name for name in PROVIDER_ORDER if name not in self.disabled]
+        now = datetime.now(timezone.utc)
+        for name, until in list(self.parked.items()):
+            if until <= now:
+                self.parked.pop(name, None)
+        return [
+            name
+            for name in PROVIDER_ORDER
+            if name not in self.disabled and name not in self.parked
+        ]
+
+    def _park(self, name: str, reason: str) -> None:
+        """Park a provider until the next UTC midnight (daily quota resets)."""
+        until = datetime.now(timezone.utc).replace(
+            hour=0, minute=5, second=0, microsecond=0
+        ) + timedelta(days=1)
+        self.parked[name] = until
+        log.warning("parked provider %s until %s: %s", name, until.isoformat(), reason)
 
     def _next_names(self, count: int) -> list[str]:
         """Round-robin over the healthy providers so every one gets used."""
@@ -59,8 +84,8 @@ class InboxPool:
         )
         provider = create_provider(name, client, self.config)
         # Providers that can pick their own domain skip the ones Eddie has
-        # already credit-capped.
-        provider.avoid_domains = self.capped_domains
+        # already credit-capped and the ones already used in this process.
+        provider.avoid_domains = self.capped_domains | self.used_domains
         try:
             await provider.create_inbox()
         except Exception:
@@ -80,14 +105,23 @@ class InboxPool:
                 )
                 for name, result in zip(names, results):
                     if isinstance(result, BaseException):
+                        detail = str(result)
+                        if "402" in detail or "out of credits" in detail:
+                            self._park(name, detail)
+                            continue
                         self.failures[name] = self.failures.get(name, 0) + 1
                         if self.failures[name] >= MAX_PROVIDER_FAILURES:
                             self.disabled.add(name)
                         continue
                     self.failures[name] = 0
                     self.ready.append(result)
+                    provider, _, _ = result
+                    if "@" in provider.address:
+                        self.used_domains.add(provider.address.rsplit("@", 1)[-1].lower())
+                    log.info(
+                        "inbox ready via %s: %s", name, provider.address
+                    )
                     if progress:
-                        provider, _, _ = result
                         await progress(len(self.ready), count, provider.address)
                 if len(self.ready) < count:
                     await asyncio.sleep(2)

@@ -63,6 +63,12 @@ class BoomlifyMail:
             response = await self.client.request(method, self.API + path, **kwargs)
         except httpx.HTTPError as exc:
             raise TempMailError(f"boomlify network error: {exc}") from exc
+        if response.status_code == 402:
+            # The shared free key runs out of credits daily. The pool parks the
+            # provider until the reset instead of hammering the API.
+            raise TempMailError(
+                "boomlify out of credits (402) - daily free reset required"
+            )
         if response.status_code >= 400:
             raise TempMailError(f"boomlify {response.status_code}: {response.text[:200]}")
         try:
@@ -372,7 +378,7 @@ class TsukaisuteMail:
 # that hands out a fresh domain per inbox, and Eddie pays the welcome credits
 # per domain. GuerrillaMail is implemented but not rotated in - its only
 # reachable domain (guerrillamailblock.com) is already credit-capped by Eddie.
-PROVIDER_ORDER = ("boomlify", "boomlify", "grabmail", "tsukaisute")
+PROVIDER_ORDER = ("boomlify", "boomlify", "grabmail", "tsukaisute", "mailgw")
 
 
 def create_provider(name: str, client: httpx.AsyncClient, config: Config):
@@ -388,4 +394,8 @@ def create_provider(name: str, client: httpx.AsyncClient, config: Config):
         from tempmail import TempMail
 
         return TempMail(client, config)
+    if name == "mailgw":
+        from tempmail import MailGw
+
+        return MailGw(client, config)
     raise TempMailError(f"unknown mail provider: {name}")
