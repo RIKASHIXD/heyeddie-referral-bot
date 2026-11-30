@@ -376,9 +376,16 @@ class TsukaisuteMail:
 
 # Rotation order. Boomlify appears twice on purpose: it is the only provider
 # that hands out a fresh domain per inbox, and Eddie pays the welcome credits
-# per domain. GuerrillaMail is implemented but not rotated in - its only
-# reachable domain (guerrillamailblock.com) is already credit-capped by Eddie.
-PROVIDER_ORDER = ("boomlify", "boomlify", "grabmail", "tsukaisute", "mailgw")
+# per domain. GuerrillaMail picks its domain per source IP, so it is worth
+# trying: if its domain is already credit-capped the pool parks it.
+PROVIDER_ORDER = (
+    "boomlify",
+    "boomlify",
+    "grabmail",
+    "tsukaisute",
+    "guerrillamail",
+    "mailgw",
+)
 
 
 def create_provider(name: str, client: httpx.AsyncClient, config: Config):
