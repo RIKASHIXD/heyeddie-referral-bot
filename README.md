@@ -69,11 +69,24 @@ Eddie limits free welcome credits **per email domain**. Once a domain's cap is r
 
 No referral credit is awarded for such an account. `euploading.com` (mail.tm's only domain) is capped. Boomlify issues addresses across a large rotating domain pool; a fresh domain returns 500 welcome credits, and after the first import the balance becomes **687** (500 − 63 import + 250 referral welcome) — confirming the referral was counted.
 
+Because a capped domain can only ever pay out once, every provider is expected to hand out **fresh domains**. The pool tracks capped domains and asks each provider to avoid them.
+
 The bot checks `/api/credits/workspaces` right after signup. A 0 balance or `domain_cap` marks that domain as capped and the worker retries with a new inbox/domain, up to `DOMAIN_RETRIES` (default 8). Only credited accounts are imported.
 
 ### Disposable mail and parallelism
 
-`providers.py` exposes two keyless providers: Boomlify (many rotating domains, instant creation) and mail.tm (one capped domain, one inbox per 60s per IP). Boomlify is tried first; mail.tm is a fallback.
+`providers.py` exposes four keyless providers, all verified live against a real Eddie sign-up:
+
+| Provider | Domains | Notes |
+|---|---|---|
+| **boomlify** | large rotating pool (.store, .edu.rs, …) | instant creation, fresh domain per inbox |
+| **grabmail** | grabmail.io, mixozia.com, linqmail.com | fastest, code arrives in the message preview |
+| **tsukaisute** | postmarkbox.uk | serves `verification_code` directly |
+| **guerrillamail** | guerrillamailblock.com | last resort — Eddie already caps this domain |
+
+mail.tm is still importable but no longer part of the rotation: it now serves only the capped `euploading.com` domain and rate-limits account creation to one inbox per minute per IP.
+
+The pool round-robins over the healthy providers so every one of them gets used, skips domains already known to be capped, and parks a provider that keeps failing.
 
 `pool.py` keeps ready inboxes and tracks capped domains. A batch launches all account workers together — signup, OTP handling, credit check, and import run concurrently for 2–3 accounts.
 
@@ -125,10 +138,10 @@ Every command returns a bordered HTML card with monospaced `<code>` values, shad
 |---|---|
 | `bot.py` | Telegram handlers, keyboards, live card edits, parallel batch loop |
 | `ui.py` | HTML card layouts, progress bars, stage mapping |
-| `providers.py` | Boomlify and mail.tm inbox providers |
-| `pool.py` | ready-inbox pool, capped-domain tracking |
+| `providers.py` | Boomlify, Grabmail, Tsukaisute and GuerrillaMail inbox providers |
+| `pool.py` | ready-inbox pool, capped-domain tracking, provider round-robin |
 | `eddie.py` | Signup, invite normalization, first-import pipeline, polling, retries |
-| `tempmail.py` | mail.tm client and code polling |
+| `tempmail.py` | mail.tm client and code polling (manual use) |
 | `errors.py` | cooperative cancellation exception |
 | `store.py` | SQLite records (`data/accounts.db`) |
 | `config.py` | `.env` loading and defaults |
@@ -141,7 +154,7 @@ Every command returns a bordered HTML card with monospaced `<code>` values, shad
 - Every account uses a **fresh `httpx.AsyncClient`** with its own cookie jar; sessions and invite attribution never leak between workers.
 - `PARALLEL_WORKERS` is a semaphore limit. Workers start `STAGGER_SECONDS` apart and each poll their own inbox independently.
 - Code requests retry on HTTP 429 and on a missing code, up to three attempts.
-- The first run waits while the inbox pool fills at one inbox per minute. The warmer keeps the pool topped up between batches, so later runs start immediately.
+- The first run waits while the inbox pool fills. Mail.tm used to throttle this to one inbox per minute; the keyless providers in `providers.py` create inboxes immediately, so the pool fills in seconds. The warmer keeps the pool topped up between batches, so later runs start immediately.
 - `IMPORT_TIMEOUT` defaults to 420 seconds; Eddie's import usually finishes in about 45–60 seconds.
 - `/run` is capped at 10 per batch; `/status` shows the local `imported` count against the 10-reward ceiling.
 - Failed imports are logged with Eddie's error text and recorded as `failed`; Eddie refunds credits for backend failures.

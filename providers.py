@@ -1,10 +1,20 @@
-"""Temp-mail providers. Boomlify rotates many domains; mail.tm is one capped domain."""
+"""Temp-mail providers.
+
+Boomlify rotates many domains; grabmail, guerrillamail and tsukaisute are
+keyless public APIs that were verified live against Eddie sign-up. mail.tm is
+kept for manual use only: it now serves a single capped domain (euploading.com)
+and rate-limits account creation.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import html
+import json
+import random
 import re
+import secrets
+import string
 from typing import Any
 
 import httpx
@@ -14,6 +24,18 @@ from errors import StoppedError
 from tempmail import TempMailError
 
 CODE = re.compile(r"(?<!\d)(\d{6})(?!\d)")
+
+
+def _local_part(prefix: str = "eddie", length: int = 10) -> str:
+    alphabet = string.ascii_lowercase + string.digits
+    return prefix + "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+def _pick_domain(candidates: tuple[str, ...], avoid: set[str]) -> str:
+    """Choose a domain, skipping ones already known to be credit-capped."""
+    fresh = [d for d in candidates if d.lower() not in avoid]
+    pool = fresh or list(candidates)
+    return random.choice(pool)
 
 
 class BoomlifyMail:
@@ -30,6 +52,7 @@ class BoomlifyMail:
         self.password = ""
         self.token = self.KEY
         self.email_id = ""
+        self.avoid_domains: set[str] = set()
 
     @property
     def domain(self) -> str:
@@ -84,12 +107,265 @@ class BoomlifyMail:
         raise TempMailError("no six-digit code arrived before the timeout")
 
 
-PROVIDER_ORDER = ("boomlify", "mailtm")
+class GuerrillaMail:
+    """Keyless GuerrillaMail session API. Fresh address per session."""
+
+    label = "guerrillamail"
+    API = "https://api.guerrillamail.com/ajax.php"
+    HEADERS = {
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Referer": "https://www.guerrillamail.com/",
+    }
+    # Guerrilla asks for at most one request per second per session, so the
+    # poll loop stays deliberately slow.
+    MIN_POLL = 5.0
+
+    def __init__(self, client: httpx.AsyncClient, config: Config):
+        self.client = client
+        self.config = config
+        self.address = ""
+        self.password = ""
+        self.token = ""
+        self.avoid_domains: set[str] = set()
+
+    async def _call(self, func: str, **params: Any) -> dict[str, Any]:
+        query = {"f": func, "ip": "127.0.0.1", "agent": "chrome", **params}
+        try:
+            response = await self.client.get(self.API, params=query, headers=self.HEADERS)
+        except httpx.HTTPError as exc:
+            raise TempMailError(f"guerrillamail network error: {exc}") from exc
+        if response.status_code >= 400:
+            raise TempMailError(f"guerrillamail {response.status_code}: {response.text[:160]}")
+        try:
+            data = response.json()
+        except ValueError:
+            raise TempMailError("guerrillamail returned non-JSON") from None
+        return data if isinstance(data, dict) else {}
+
+    async def create_inbox(self) -> str:
+        data = await self._call("get_email_address")
+        self.address = str(data.get("email_addr", ""))
+        self.token = str(data.get("sid_token", ""))
+        if not self.address or not self.token:
+            raise TempMailError(f"guerrillamail did not return an inbox: {str(data)[:160]}")
+        # GuerrillaMail serves a single domain from this region and Eddie
+        # already caps it, so once it is known to be capped, stop using it.
+        domain = self.address.rsplit("@", 1)[-1].lower()
+        if domain in self.avoid_domains:
+            raise TempMailError(f"guerrillamail domain is credit-capped: {domain}")
+        return self.address
+
+    async def wait_for_code(
+        self,
+        timeout: int | None = None,
+        interval: float | None = None,
+        sender_hint: str = "workos-mail.com",
+        cancel: asyncio.Event | None = None,
+    ) -> str:
+        deadline = asyncio.get_running_loop().time() + (timeout or self.config.code_timeout)
+        pause = max(interval or self.config.poll_interval, self.MIN_POLL)
+        seen: set[str] = set()
+        failures = 0
+
+        while asyncio.get_running_loop().time() < deadline:
+            if cancel is not None and cancel.is_set():
+                raise StoppedError("stopped while waiting for email code")
+            try:
+                data = await self._call("check_email", seq=0, sid_token=self.token)
+                failures = 0
+            except TempMailError:
+                failures += 1
+                if failures >= 8:
+                    raise
+                await asyncio.sleep(pause)
+                continue
+
+            for message in data.get("list", []) or []:
+                mail_id = str(message.get("mail_id", ""))
+                if not mail_id or mail_id in seen:
+                    continue
+                seen.add(mail_id)
+                if sender_hint not in json.dumps(message).lower():
+                    continue
+                body = message.get("mail_excerpt") or ""
+                try:
+                    full = await self._call(
+                        "fetch_email", email_id=mail_id, sid_token=self.token
+                    )
+                    body = full.get("mail_body") or body
+                except TempMailError:
+                    pass
+                match = CODE.search(str(body))
+                if match:
+                    return match.group(1)
+
+            await asyncio.sleep(pause)
+
+        raise TempMailError("no six-digit code arrived before the timeout")
+
+
+class Grabmail:
+    """Keyless public API. Three rotating domains, one mailbox per address."""
+
+    label = "grabmail"
+    API = "https://grabmail.io/api/v1"
+    DOMAINS = ("grabmail.io", "mixozia.com", "linqmail.com")
+    MIN_POLL = 3.0
+
+    def __init__(self, client: httpx.AsyncClient, config: Config):
+        self.client = client
+        self.config = config
+        self.address = ""
+        self.password = ""
+        self.token = ""
+        self.avoid_domains: set[str] = set()
+
+    async def _call(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        try:
+            response = await self.client.request(method, f"{self.API}/{path}", **kwargs)
+        except httpx.HTTPError as exc:
+            raise TempMailError(f"grabmail network error: {exc}") from exc
+        if response.status_code >= 400:
+            raise TempMailError(f"grabmail {response.status_code}: {response.text[:160]}")
+        try:
+            data = response.json()
+        except ValueError:
+            raise TempMailError("grabmail returned non-JSON") from None
+        return data if isinstance(data, dict) else {}
+
+    async def create_inbox(self) -> str:
+        domain = _pick_domain(self.DOMAINS, self.avoid_domains)
+        self.address = f"{_local_part()}@{domain}"
+        data = await self._call("GET", "mailbox", params={"address": self.address})
+        if str(data.get("address", "")).lower() != self.address.lower():
+            raise TempMailError(f"grabmail did not accept {self.address}: {str(data)[:120]}")
+        return self.address
+
+    async def wait_for_code(
+        self,
+        timeout: int | None = None,
+        interval: float | None = None,
+        sender_hint: str = "workos-mail.com",
+        cancel: asyncio.Event | None = None,
+    ) -> str:
+        deadline = asyncio.get_running_loop().time() + (timeout or self.config.code_timeout)
+        pause = max(interval or self.config.poll_interval, self.MIN_POLL)
+        failures = 0
+
+        while asyncio.get_running_loop().time() < deadline:
+            if cancel is not None and cancel.is_set():
+                raise StoppedError("stopped while waiting for email code")
+            try:
+                data = await self._call("GET", "mailbox", params={"address": self.address})
+                failures = 0
+            except TempMailError:
+                failures += 1
+                if failures >= 8:
+                    raise
+                await asyncio.sleep(pause)
+                continue
+
+            for message in data.get("messages", []) or []:
+                if sender_hint not in json.dumps(message).lower():
+                    continue
+                match = CODE.search(json.dumps(message))
+                if match:
+                    return match.group(1)
+
+            await asyncio.sleep(pause)
+
+        raise TempMailError("no six-digit code arrived before the timeout")
+
+
+class TsukaisuteMail:
+    """Keyless public API. Hands out the verification code directly."""
+
+    label = "tsukaisute"
+    API = "https://tsukaisutemail.com/api/v1"
+    # 60 requests per minute for the whole API, so poll slowly.
+    MIN_POLL = 5.0
+
+    def __init__(self, client: httpx.AsyncClient, config: Config):
+        self.client = client
+        self.config = config
+        self.address = ""
+        self.password = ""
+        self.token = ""
+        self.avoid_domains: set[str] = set()
+
+    async def _call(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        try:
+            response = await self.client.request(method, f"{self.API}/{path}", **kwargs)
+        except httpx.HTTPError as exc:
+            raise TempMailError(f"tsukaisute network error: {exc}") from exc
+        if response.status_code == 429:
+            raise TempMailError("tsukaisute rate limit (429)")
+        if response.status_code >= 400:
+            raise TempMailError(f"tsukaisute {response.status_code}: {response.text[:160]}")
+        try:
+            data = response.json()
+        except ValueError:
+            raise TempMailError("tsukaisute returned non-JSON") from None
+        return data if isinstance(data, dict) else {}
+
+    async def create_inbox(self) -> str:
+        data = await self._call("POST", "address")
+        self.address = str(data.get("address", ""))
+        if not self.address or "@" not in self.address:
+            raise TempMailError(f"tsukaisute did not return an inbox: {str(data)[:120]}")
+        return self.address
+
+    async def wait_for_code(
+        self,
+        timeout: int | None = None,
+        interval: float | None = None,
+        sender_hint: str = "workos-mail.com",
+        cancel: asyncio.Event | None = None,
+    ) -> str:
+        deadline = asyncio.get_running_loop().time() + (timeout or self.config.code_timeout)
+        pause = max(interval or self.config.poll_interval, self.MIN_POLL)
+        failures = 0
+
+        while asyncio.get_running_loop().time() < deadline:
+            if cancel is not None and cancel.is_set():
+                raise StoppedError("stopped while waiting for email code")
+            try:
+                data = await self._call("GET", f"inbox/{self.address}")
+                failures = 0
+            except TempMailError:
+                failures += 1
+                if failures >= 8:
+                    raise
+                await asyncio.sleep(pause)
+                continue
+
+            for message in data.get("messages", []) or []:
+                if sender_hint not in json.dumps(message).lower():
+                    continue
+                direct = message.get("verification_code")
+                if direct:
+                    return str(direct).strip()
+                match = CODE.search(json.dumps(message))
+                if match:
+                    return match.group(1)
+
+            await asyncio.sleep(pause)
+
+        raise TempMailError("no six-digit code arrived before the timeout")
+
+
+PROVIDER_ORDER = ("boomlify", "grabmail", "tsukaisute", "guerrillamail")
 
 
 def create_provider(name: str, client: httpx.AsyncClient, config: Config):
     if name == "boomlify":
         return BoomlifyMail(client, config)
+    if name == "grabmail":
+        return Grabmail(client, config)
+    if name == "guerrillamail":
+        return GuerrillaMail(client, config)
+    if name == "tsukaisute":
+        return TsukaisuteMail(client, config)
     if name == "mailtm":
         from tempmail import TempMail
 
