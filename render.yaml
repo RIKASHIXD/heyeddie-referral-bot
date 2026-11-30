@@ -6,8 +6,9 @@
 # upwards in capacity and PARALLEL_WORKERS instead.
 #
 # Notes:
-#  - `standard` plan keeps the service always on (Free tier suspends).
-#  - Postgres moves to `standard` so it doesn't expire after 90 days like the
+#  - `1c-2g` is Render's current "Scale" compute plan (1 CPU / 2 GB). The old
+#    `standard` / `free` plan ids are legacy and rejected for new resources.
+#  - Postgres moves to `1c-2g` so it doesn't expire after 30/90 days like the
 #    free tier, and gets daily snapshots.
 #  - `PYTHONUNBUFFERED=1` mirrors the Dockerfile so logs flush in real time.
 #  - `LOG_LEVEL=INFO` is consumed by bot.py to override the root logger
@@ -17,7 +18,7 @@ services:
   - type: worker
     name: eddie-referral-bot
     runtime: docker
-    plan: standard
+    plan: 1c-2g
     region: oregon
     branch: main
     autoDeploy: true
@@ -57,7 +58,8 @@ services:
 
 databases:
   - name: eddie-bot-db
-    plan: standard
+    plan: 1c-2g
+    diskSizeGB: 5
     region: oregon
     databaseName: eddiebot
     user: eddiebot
