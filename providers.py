@@ -234,12 +234,26 @@ class Grabmail:
         return data if isinstance(data, dict) else {}
 
     async def create_inbox(self) -> str:
-        domain = _pick_domain(self.DOMAINS, self.avoid_domains)
-        self.address = f"{_local_part()}@{domain}"
-        data = await self._call("GET", "mailbox", params={"address": self.address})
-        if str(data.get("address", "")).lower() != self.address.lower():
-            raise TempMailError(f"grabmail did not accept {self.address}: {str(data)[:120]}")
-        return self.address
+        # Grabmail intermittently answers 502/530 for a single domain, so every
+        # candidate domain is tried before the provider is considered down.
+        domains = [d for d in self.DOMAINS if d.lower() not in self.avoid_domains]
+        if not domains:
+            domains = list(self.DOMAINS)
+        random.shuffle(domains)
+        problem = ""
+        for domain in domains:
+            address = f"{_local_part()}@{domain}"
+            try:
+                data = await self._call("GET", "mailbox", params={"address": address})
+            except TempMailError as exc:
+                problem = str(exc)
+                continue
+            if str(data.get("address", "")).lower() != address.lower():
+                problem = f"grabmail did not accept {address}"
+                continue
+            self.address = address
+            return self.address
+        raise TempMailError(f"grabmail could not open a mailbox: {problem}")
 
     async def wait_for_code(
         self,
@@ -354,7 +368,11 @@ class TsukaisuteMail:
         raise TempMailError("no six-digit code arrived before the timeout")
 
 
-PROVIDER_ORDER = ("boomlify", "grabmail", "tsukaisute", "guerrillamail")
+# Rotation order. Boomlify appears twice on purpose: it is the only provider
+# that hands out a fresh domain per inbox, and Eddie pays the welcome credits
+# per domain. GuerrillaMail is implemented but not rotated in - its only
+# reachable domain (guerrillamailblock.com) is already credit-capped by Eddie.
+PROVIDER_ORDER = ("boomlify", "boomlify", "grabmail", "tsukaisute")
 
 
 def create_provider(name: str, client: httpx.AsyncClient, config: Config):

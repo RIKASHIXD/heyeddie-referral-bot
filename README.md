@@ -79,14 +79,14 @@ The bot checks `/api/credits/workspaces` right after signup. A 0 balance or `dom
 
 | Provider | Domains | Notes |
 |---|---|---|
-| **boomlify** | large rotating pool (.store, .edu.rs, …) | instant creation, fresh domain per inbox |
-| **grabmail** | grabmail.io, mixozia.com, linqmail.com | fastest, code arrives in the message preview |
+| **boomlify** | large rotating pool (.store, .site, .edu.rs, …) | instant creation, fresh domain per inbox — the workhorse |
+| **grabmail** | grabmail.io, mixozia.com, linqmail.com | fast, code arrives in the message preview; the service is flaky, so every domain is tried and outages are parked automatically |
 | **tsukaisute** | postmarkbox.uk | serves `verification_code` directly |
-| **guerrillamail** | guerrillamailblock.com | last resort — Eddie already caps this domain |
+| **guerrillamail** | guerrillamailblock.com | implemented but not rotated in — Eddie already caps that domain, so accounts made with it get 0 credits |
 
 mail.tm is still importable but no longer part of the rotation: it now serves only the capped `euploading.com` domain and rate-limits account creation to one inbox per minute per IP.
 
-The pool round-robins over the healthy providers so every one of them gets used, skips domains already known to be capped, and parks a provider that keeps failing.
+The pool round-robins over the healthy providers so every one of them gets used, skips domains already known to be capped, and parks a provider that keeps failing. Boomlify occupies two slots in the rotation because it is the only provider that hands out a fresh domain for every inbox — and Eddie pays the welcome credits per domain.
 
 `pool.py` keeps ready inboxes and tracks capped domains. A batch launches all account workers together — signup, OTP handling, credit check, and import run concurrently for 2–3 accounts.
 
